@@ -55,7 +55,8 @@ All endpoints except `GET /health` require `Authorization: Bearer <PHOTOS_RAG_AP
 
 - **No raw ingestion**: Only pre-vetted, EXIF-stripped SAFE records and thumbnails should be loaded into `PHOTO_ASSET`, `PHOTO_VECTOR`, and `thumbs_safe.sqlite`.
 - **Fail-closed UUID checks**: Every lookup validates strict UUID format, verifies membership in `PHOTO_ASSET` (even for thumbnail fetches), and returns `404` for invalid or absent UUIDs without leaking status.
-- **Constant-time Bearer auth**: All MCP and REST routes (except `/health`) verify tokens with `hmac.compare_digest`.
+- **Constant-time multi-principal Bearer auth**: Supports per-principal SHA-256 verifiers via `PHOTOS_RAG_TOKENS_FILE` or `PHOTOS_RAG_TOKENS_JSON` (with single-token `PHOTOS_RAG_API_TOKEN` fallback), rejects duplicate `Authorization` headers, verifies via `hmac.compare_digest`, and logs non-PII principal audit lines (never logging tokens, queries, OCR, or Drive URLs).
+- **Hardened runtime & caching**: Bounded Oracle pool acquire (`POOL_GETMODE_TIMEDWAIT`), contact-sheet concurrency semaphore, single-flight query embedding cache with response-size cap, `AsyncExitStack` lifespan cleanup, `timeout_graceful_shutdown=15`, and `Cache-Control: private, no-store` on image responses.
 - **Loopback bind + DNS rebinding protection**: Binds strictly to `127.0.0.1` (`PHOTOS_RAG_PORT`) and checks `Host` headers against loopback + `PHOTOS_RAG_ALLOWED_HOSTS` + host parsed from `PHOTOS_RAG_PUBLIC_BASE`.
 - **No secrets in code**: All database credentials, wallet paths, API tokens, and public URLs come from environment variables.
 

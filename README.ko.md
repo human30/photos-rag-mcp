@@ -55,7 +55,8 @@ photos-rag-mcp (FastAPI + MCPServer, 127.0.0.1:28300)
 
 - **사전 정제 데이터만 적재**: EXIF가 제거되고 비공개·개인정보가 차단된 SAFE 데이터·썸네일만 `PHOTO_ASSET`, `PHOTO_VECTOR`, `thumbs_safe.sqlite`에 적재하는 것을 전제로 합니다.
 - **Fail-Closed UUID 검증**: 썸네일 조회까지 포함해 모든 UUID가 `PHOTO_ASSET`에 존재하는지 확인하며, 형식 오류·미존재 시 `404`만 반환합니다.
-- **상수시간 Bearer 인증**: `/health` 외 모든 MCP·REST 경로에서 `hmac.compare_digest`로 검증합니다.
+- **상수시간 멀티 프린시펄 Bearer 인증**: `PHOTOS_RAG_TOKENS_FILE` / `PHOTOS_RAG_TOKENS_JSON`으로 클라이언트별 SHA-256 verifier를 지원하며(단일 `PHOTOS_RAG_API_TOKEN` 폴백), 중복 `Authorization` 헤더 거부, `hmac.compare_digest` 검증, 비식별(토큰·질의·OCR·URL 제외) 감사 로그를 남깁니다.
+- **런타임 안정화**: Oracle 풀 획득 타임아웃(`POOL_GETMODE_TIMEDWAIT`), 컨택트시트 동시성 세마포어, 임베딩 single-flight·응답 크기 제한, `AsyncExitStack` 종료 정리, `timeout_graceful_shutdown=15`, 이미지 응답 `Cache-Control: private, no-store`를 적용했습니다.
 - **루프백 바인드 및 DNS 리바인딩 방어**: `127.0.0.1`에만 바인딩하고, `Host` 헤더를 루프백 + `PHOTOS_RAG_ALLOWED_HOSTS` + `PHOTOS_RAG_PUBLIC_BASE` 호스트로 제한합니다.
 - **코드 내 시크릿 제로**: DB 계정, 지갑 경로, 토큰, 공개 도메인은 전부 환경변수로 주입합니다.
 

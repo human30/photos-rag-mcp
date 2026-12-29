@@ -1,13 +1,16 @@
 """Offline unit tests for photos-rag-mcp (no Oracle ADB or network required)."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import math
 import pathlib
 import sqlite3
 import sys
+import threading
 
+import httpx
 import numpy as np
 from PIL import Image
 
@@ -60,18 +63,79 @@ def test_normalize_uuid() -> None:
 
 
 def test_verify_bearer_constant_time() -> None:
-    old = server.STATE.api_token
-    server.STATE.api_token = "tok-ok"
+    old = server.STATE.token_verifiers
+    tok_a_hash = hashlib.sha256(b"tok-ok").hexdigest()
+    server.STATE.token_verifiers = {
+        "alpha": f"{tok_a_hash}",
+        "beta": hashlib.sha256(b"tok-beta").hexdigest(),
+    }
     try:
         assert server._verify_bearer("Bearer tok-ok") is True
+        assert server._verify_bearer_principal("Bearer tok-ok") == "alpha"
+        assert server._verify_bearer_principal("Bearer tok-beta") == "beta"
         assert server._verify_bearer("Bearer tok-bad") is False
         assert server._verify_bearer("Basic dXNlcjpwYXNz") is False
         assert server._verify_bearer("Bearer ") is False
         assert server._verify_bearer(None) is False
-        server.STATE.api_token = ""
+        server.STATE.token_verifiers = {}
         assert server._verify_bearer("Bearer tok-ok") is False
     finally:
-        server.STATE.api_token = old
+        server.STATE.token_verifiers = old
+
+
+def test_load_token_verifiers_and_duplicate_auth_header(tmp_path: pathlib.Path) -> None:
+    tok_file = tmp_path / "tokens.json"
+    raw_hex = hashlib.sha256(b"p1-val").hexdigest()
+    tok_file.write_text(
+        f'{{"client-a": "sha256:{raw_hex}", "client-b": "p2-val"}}',
+        encoding="utf-8",
+    )
+    verifiers = server._load_token_verifiers({"PHOTOS_RAG_TOKENS_FILE": str(tok_file)})
+    assert verifiers["client-a"] == raw_hex
+    assert verifiers["client-b"] == hashlib.sha256(b"p2-val").hexdigest()
+
+    called = {"count": 0}
+
+    async def dummy_target(scope, receive, send):
+        called["count"] += 1
+
+    old = server.STATE.token_verifiers
+    server.STATE.token_verifiers = verifiers
+    try:
+        mw = server.McpBearerAuthASGI(dummy_target)
+        statuses: list[int] = []
+
+        async def _run_case(headers):
+            statuses.clear()
+
+            async def send(msg):
+                if msg.get("type") == "http.response.start":
+                    statuses.append(msg["status"])
+
+            async def recv():
+                return {"type": "http.request", "body": b""}
+
+            await mw({"type": "http", "headers": headers}, recv, send)
+            return list(statuses)
+
+        # Duplicate Authorization header MUST return 401
+        res_dup = asyncio.run(
+            _run_case(
+                [
+                    (b"authorization", b"Bearer p1-val"),
+                    (b"authorization", b"Bearer p2-val"),
+                ]
+            )
+        )
+        assert res_dup == [401]
+        assert called["count"] == 0
+
+        # Single valid Authorization header passes through
+        res_ok = asyncio.run(_run_case([(b"authorization", b"Bearer p1-val")]))
+        assert res_ok == []
+        assert called["count"] == 1
+    finally:
+        server.STATE.token_verifiers = old
 
 
 def test_build_oracle_text_query_sanitizes() -> None:
@@ -82,6 +146,12 @@ def test_build_oracle_text_query_sanitizes() -> None:
     assert "AND" not in [part.strip(" {}") for part in q.split(",")]
     assert server.build_oracle_text_query("   ") is None
     assert server.build_oracle_text_query("and or not") is None
+    # Single-char Korean & >64-char token edge cases
+    assert server.build_oracle_text_query("꽃 바다") == "{꽃} , {바다}"
+    assert server.build_oracle_text_query("산 여행") == "{산} , {여행}"
+    assert server.build_oracle_text_query("꽃 --") == "{꽃}"
+    assert server.build_oracle_text_query("a" * 130) is None
+    assert server.build_oracle_text_query("가" * 130) is None
 
 
 def test_extract_gentle_hints() -> None:
@@ -125,6 +195,13 @@ def test_normalize_vector_guards_zero_and_bad_dims() -> None:
     assert len(out) == server.EMBED_DIM
     norm = float(np.linalg.norm(np.asarray(out, dtype=np.float32)))
     assert math.isclose(norm, 1.0, rel_tol=1e-5, abs_tol=1e-5)
+
+    # float64 norm avoids overflow on huge finite float32 elements
+    huge = np.zeros(server.EMBED_DIM, dtype=np.float32)
+    huge[0] = np.float32(1e20)
+    out_huge = server._normalize_vector(huge)
+    assert out_huge is not None
+    assert math.isclose(out_huge[0], 1.0, rel_tol=1e-5, abs_tol=1e-5)
 
 
 def test_compute_allowed_hosts_and_thumb_url(monkeypatch) -> None:
@@ -191,3 +268,58 @@ def test_thumbs_store_render_and_contact_sheet(tmp_path: pathlib.Path) -> None:
             assert sheet_img.size[0] > 500 and sheet_img.size[1] > 500
     finally:
         store.close()
+
+
+def test_thumbs_store_cross_thread_close(tmp_path: pathlib.Path) -> None:
+    uuids = ["11111111-1111-1111-1111-111111111111"]
+    db_path = _make_synthetic_thumbs_db(tmp_path, uuids)
+    store = server.ThumbsStore(str(db_path))
+    worker_result: list[int] = []
+
+    def _worker() -> None:
+        worker_result.append(store.count())
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join(timeout=5)
+    assert worker_result == [1]
+    assert len(store._conns) == 1
+    # Closing from main thread must succeed cleanly without ProgrammingError
+    store.close()
+    assert len(store._conns) == 0
+
+
+def test_query_embedder_single_flight() -> None:
+    async def _run() -> None:
+        emb = server.QueryEmbedder("dummy-test-val")
+        calls = {"n": 0}
+        vec_vals = [1.0] + [0.0] * (server.EMBED_DIM - 1)
+
+        async def _fake_stream(method, url, headers=None, json=None):
+            raise AssertionError("stream should be patched via context manager")
+
+        class _FakeResp:
+            status_code = 200
+
+            async def __aenter__(self):
+                calls["n"] += 1
+                await asyncio.sleep(0.05)
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self):
+                import json as _json
+
+                yield _json.dumps({"embedding": {"values": vec_vals}}).encode("utf-8")
+
+        emb._client.stream = lambda *a, **kw: _FakeResp()  # type: ignore[method-assign]
+        try:
+            results = await asyncio.gather(*[emb.embed("same query") for _ in range(10)])
+        finally:
+            await emb.close()
+        assert calls["n"] == 1
+        assert all(vec is not None and warn is None for vec, warn in results)
+
+    asyncio.run(_run())

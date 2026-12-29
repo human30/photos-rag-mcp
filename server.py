@@ -6,7 +6,10 @@ import array
 import asyncio
 import base64
 import collections
+import contextvars
 import datetime
+import faulthandler
+import hashlib
 import hmac
 import io
 import json
@@ -22,7 +25,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,7 +33,7 @@ import httpx
 import numpy as np
 import oracledb
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 from mcp import types as mcp_types
 from mcp.server.mcpserver import MCPServer
@@ -315,28 +318,25 @@ def build_oracle_text_query(query: str) -> str | None:
     """Sanitize Korean/English tokens into a safe Oracle Text ACCUM query."""
     if not query:
         return None
-    raw_tokens = re.findall(r"[A-Za-z0-9가-힣._-]{2,64}", query)
-    if not raw_tokens:
-        raw_tokens = re.findall(r"[가-힣]{1,64}", query)
     terms: list[str] = []
     seen: set[str] = set()
-    for tok in raw_tokens:
-        clean = tok.strip("._-")
-        if not clean:
+    for match in re.finditer(r"[A-Za-z0-9가-힣._-]+", query[:2000]):
+        clean = match.group(0).strip("._-")
+        if not clean or len(clean) > 64:
             continue
         if len(clean) < 2 and not re.match(r"^[가-힣]$", clean):
             continue
         low = clean.lower()
         if low in CTX_RESERVED:
             continue
-        # Escape Oracle Text brace/backslash operators safely by stripping braces
-        # and escaping backslashes inside {...}.
         safe = re.sub(r"[{}]", "", clean).replace("\\", "")
         if not safe:
             continue
-        if low not in seen and len(terms) < 12:
+        if low not in seen:
             seen.add(low)
             terms.append("{" + safe + "}")
+            if len(terms) >= 12:
+                break
     if not terms:
         return None
     return " , ".join(terms)
@@ -378,7 +378,7 @@ def _normalize_vector(vals: Any) -> array.array | None:
         return None
     if not np.all(np.isfinite(arr)):
         return None
-    norm = float(np.linalg.norm(arr))
+    norm = float(np.linalg.norm(arr.astype(np.float64)))
     if not math.isfinite(norm) or norm < 1e-8:
         return None
     arr = np.ascontiguousarray(arr / norm, dtype=np.float32)
@@ -387,8 +387,11 @@ def _normalize_vector(vals: Any) -> array.array | None:
     return out
 
 
+EMBED_MAX_RESPONSE_BYTES = 262_144
+
+
 class QueryEmbedder:
-    """Async Gemini embedding-2 client with 2.5s timeout and 512-entry LRU cache."""
+    """Async Gemini embedding-2 client with 2.5s timeout, single-flight dedup, and 512-entry LRU cache."""
 
     def __init__(self, api_key: str):
         self._api_key = api_key.strip()
@@ -398,6 +401,7 @@ class QueryEmbedder:
         )
         self._cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
         self._lock = threading.Lock()
+        self._inflight: dict[str, asyncio.Task[tuple[array.array | None, str | None]]] = {}
         self._hits = 0
         self._misses = 0
 
@@ -409,21 +413,10 @@ class QueryEmbedder:
         with self._lock:
             return {"size": len(self._cache), "hits": self._hits, "misses": self._misses}
 
-    async def embed(self, text: str) -> tuple[array.array | None, str | None]:
-        if not self._api_key:
-            return None, "gemini_unconfigured"
-        norm_key = " ".join((text or "").strip().split())
-        if not norm_key:
-            return None, "empty_query"
-        with self._lock:
-            cached = self._cache.get(norm_key)
-            if cached is not None:
-                self._cache.move_to_end(norm_key)
-                self._hits += 1
-                return cached, None
-            self._misses += 1
+    async def _fetch_embed(self, norm_key: str) -> tuple[array.array | None, str | None]:
         try:
-            resp = await self._client.post(
+            async with self._client.stream(
+                "POST",
                 GEMINI_EMBED_URL,
                 headers={
                     "x-goog-api-key": self._api_key,
@@ -433,11 +426,18 @@ class QueryEmbedder:
                     "content": {"parts": [{"text": norm_key[:2000]}]},
                     "outputDimensionality": EMBED_DIM,
                 },
-            )
-            if resp.status_code != 200:
-                return None, f"embed_http_{resp.status_code}"
-            data = resp.json()
-            vals = data.get("embedding", {}).get("values")
+            ) as resp:
+                if resp.status_code != 200:
+                    return None, f"embed_http_{resp.status_code}"
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > EMBED_MAX_RESPONSE_BYTES:
+                        return None, "embed_response_too_large"
+                    chunks.append(chunk)
+                data = json.loads(b"".join(chunks).decode("utf-8"))
+            vals = data.get("embedding", {}).get("values") if isinstance(data, dict) else None
             vec = _normalize_vector(vals)
             if vec is None:
                 return None, "embed_invalid_or_zero_norm"
@@ -454,7 +454,39 @@ class QueryEmbedder:
         except Exception:
             return None, "embed_error"
 
+    async def embed(self, text: str) -> tuple[array.array | None, str | None]:
+        if not self._api_key:
+            return None, "gemini_unconfigured"
+        norm_key = " ".join((text or "").strip().split())
+        if not norm_key:
+            return None, "empty_query"
+        with self._lock:
+            cached = self._cache.get(norm_key)
+            if cached is not None:
+                self._cache.move_to_end(norm_key)
+                self._hits += 1
+                return cached, None
+            self._misses += 1
+
+        task = self._inflight.get(norm_key)
+        if task is None:
+            task = asyncio.create_task(self._fetch_embed(norm_key))
+            self._inflight[norm_key] = task
+
+            def _cleanup(_: asyncio.Task[Any], key: str = norm_key, ref: asyncio.Task[Any] = task) -> None:
+                if self._inflight.get(key) is ref:
+                    self._inflight.pop(key, None)
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
     async def close(self) -> None:
+        tasks = list(self._inflight.values())
+        self._inflight.clear()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self._client.aclose()
 
 
@@ -470,8 +502,9 @@ class ThumbsStore:
         self._local = threading.local()
         self._conns: list[sqlite3.Connection] = []
         self._lock = threading.Lock()
+        self._count_lock = threading.Lock()
+        self._closed = False
         self._count_cache: tuple[float, int] = (0.0, 0)
-        self._font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
         self._font_path: str | None = next(
             (p for p in FONT_CANDIDATES if pathlib.Path(p).is_file()), None
         )
@@ -479,10 +512,12 @@ class ThumbsStore:
     def _get_conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(self._uri, uri=True, check_same_thread=True)
-            self._local.conn = conn
             with self._lock:
+                if self._closed:
+                    raise RuntimeError("Thumbnail store is closed")
+                conn = sqlite3.connect(self._uri, uri=True, check_same_thread=False)
                 self._conns.append(conn)
+            self._local.conn = conn
         return conn
 
     def count(self) -> int:
@@ -490,10 +525,15 @@ class ThumbsStore:
         ts, val = self._count_cache
         if ts > 0 and (now - ts) < THUMBS_COUNT_TTL_S:
             return val
-        conn = self._get_conn()
-        cnt = int(conn.execute("SELECT COUNT(*) FROM thumbs").fetchone()[0])
-        self._count_cache = (now, cnt)
-        return cnt
+        with self._count_lock:
+            now = time.monotonic()
+            ts, val = self._count_cache
+            if ts > 0 and (now - ts) < THUMBS_COUNT_TTL_S:
+                return val
+            conn = self._get_conn()
+            cnt = int(conn.execute("SELECT COUNT(*) FROM thumbs").fetchone()[0])
+            self._count_cache = (now, cnt)
+            return cnt
 
     def get_webp(self, uuid_val: str) -> tuple[bytes, int, int, str] | None:
         conn = self._get_conn()
@@ -506,20 +546,25 @@ class ThumbsStore:
         return bytes(row[0]), int(row[1]), int(row[2]), str(row[3])
 
     def _get_font(self, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-        with self._lock:
-            cached = self._font_cache.get(size)
-            if cached is not None:
-                return cached
-            if self._font_path:
-                try:
-                    f = ImageFont.truetype(self._font_path, size)
-                    self._font_cache[size] = f
-                    return f
-                except Exception:
-                    pass
-            f = ImageFont.load_default()
-            self._font_cache[size] = f
-            return f
+        cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] | None = getattr(
+            self._local, "fonts", None
+        )
+        if cache is None:
+            cache = {}
+            self._local.fonts = cache
+        cached = cache.get(size)
+        if cached is not None:
+            return cached
+        if self._font_path:
+            try:
+                f = ImageFont.truetype(self._font_path, size)
+                cache[size] = f
+                return f
+            except Exception:
+                pass
+        f = ImageFont.load_default()
+        cache[size] = f
+        return f
 
     @staticmethod
     def _to_rgb(img: Image.Image) -> Image.Image:
@@ -635,12 +680,16 @@ class ThumbsStore:
 
     def close(self) -> None:
         with self._lock:
-            for c in self._conns:
-                try:
-                    c.close()
-                except Exception:
-                    pass
+            self._closed = True
+            conns = list(self._conns)
             self._conns.clear()
+        for c in conns:
+            try:
+                c.close()
+            except sqlite3.Error as exc:
+                log.warning("Failed to close thumbnail DB: %s", type(exc).__name__)
+        if hasattr(self._local, "conn"):
+            delattr(self._local, "conn")
 
 
 def _configure_oracle_session(conn: oracledb.Connection, _requested_tag: str | None) -> None:
@@ -669,12 +718,16 @@ class PhotosDB:
             min=1,
             max=4,
             increment=1,
+            getmode=oracledb.POOL_GETMODE_TIMEDWAIT,
+            wait_timeout=2000,
             session_callback=_configure_oracle_session,
         )
         self._idx_lock = threading.Lock()
         self._idx = IndexState()
         self._stats_lock = threading.Lock()
         self._stats_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._health_lock = threading.Lock()
+        self._health_cache: tuple[float, dict[str, Any]] = (0.0, {})
 
     def refresh_indexes(self, force: bool = False) -> IndexState:
         now = time.monotonic()
@@ -718,23 +771,30 @@ class PhotosDB:
         return state
 
     def health_snapshot(self) -> dict[str, Any]:
-        with self.pool.acquire() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM PHOTO_ASSET")
-                asset_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM PHOTO_VECTOR")
-                vector_count = int(cur.fetchone()[0])
-        idx = self.refresh_indexes(force=False)
-        return {
-            "db_ok": True,
-            "asset_count": asset_count,
-            "vector_count": vector_count,
-            "indexes": {
-                "text_index": idx.text_index,
-                "txt_ivf": idx.txt_ivf,
-                "img_ivf": idx.img_ivf,
-            },
-        }
+        now = time.monotonic()
+        with self._health_lock:
+            ts, cached = self._health_cache
+            if ts > 0 and (now - ts) < 30.0:
+                return dict(cached)
+            with self.pool.acquire() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM PHOTO_ASSET")
+                    asset_count = int(cur.fetchone()[0])
+                    cur.execute("SELECT COUNT(*) FROM PHOTO_VECTOR")
+                    vector_count = int(cur.fetchone()[0])
+            idx = self.refresh_indexes(force=False)
+            snap = {
+                "db_ok": True,
+                "asset_count": asset_count,
+                "vector_count": vector_count,
+                "indexes": {
+                    "text_index": idx.text_index,
+                    "txt_ivf": idx.txt_ivf,
+                    "img_ivf": idx.img_ivf,
+                },
+            }
+            self._health_cache = (time.monotonic(), snap)
+            return dict(snap)
 
     @staticmethod
     def _build_where(
@@ -911,7 +971,14 @@ class PhotosDB:
                             rows = [(r[0], float(r[1])) for r in cur.fetchall() if r[0]]
                             branch_ranks["text"] = rows
                             branches_used.append("text")
-                        except oracledb.DatabaseError:
+                        except oracledb.DatabaseError as exc:
+                            err_obj = exc.args[0] if exc.args else None
+                            err_code = getattr(err_obj, "full_code", None) or getattr(err_obj, "code", None)
+                            code_str = str(err_code or "")
+                            if code_str.startswith(("DPY-", "ORA-03113", "ORA-03114", "ORA-03135", "ORA-12541", "ORA-12514")):
+                                log.warning("Oracle connection error in text branch: code=%s", code_str)
+                                raise
+                            log.warning("Oracle Text branch error: code=%s", code_str or type(exc).__name__)
                             warnings.append("text_query_error")
 
                 # Branch 2: txt_emb cosine vector search
@@ -1040,9 +1107,22 @@ class PhotosDB:
             for u in top_uuids
             if u in meta_map
         ]
+        has_vec = ("txt_emb" in branches_used) or ("img_emb" in branches_used)
+        has_txt = "text" in branches_used
+        if has_vec and has_txt:
+            retrieval_mode = "hybrid_rrf"
+        elif has_vec:
+            retrieval_mode = "vector_only"
+        elif has_txt:
+            retrieval_mode = "sparse_only"
+        else:
+            retrieval_mode = "empty"
+        degraded = bool(embed_warning and mode_low not in ("text", "sparse"))
         return {
             "query": query,
             "mode_requested": mode_low,
+            "retrieval_mode": retrieval_mode,
+            "degraded": degraded,
             "branches_used": branches_used,
             "hints_applied": hints,
             "warnings": warnings,
@@ -1335,39 +1415,121 @@ class PhotosDB:
         return dict(data)
 
     def close(self) -> None:
+        log.info("Closing Oracle connection pool")
         try:
-            self.pool.close()
-        except Exception:
-            pass
+            self.pool.close(force=False)
+            log.info("Oracle connection pool closed cleanly")
+        except oracledb.Error as exc:
+            log.warning("Graceful Oracle pool close failed (%s); forcing close", type(exc).__name__)
+            try:
+                self.pool.close(force=True)
+                log.info("Oracle connection pool force-closed")
+            except oracledb.Error as exc2:
+                log.warning("Forced Oracle pool close failed: %s", type(exc2).__name__)
+
+
+CURRENT_PRINCIPAL: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "photos_rag_principal", default="anonymous"
+)
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _normalize_token_verifier(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s or not s.isascii():
+        raise RuntimeError("Token verifier must be non-empty ASCII")
+    if s.startswith("sha256:"):
+        digest = s[7:].strip().lower()
+        if not HEX64_RE.match(digest):
+            raise RuntimeError("Invalid sha256 token verifier format")
+        return digest
+    return hashlib.sha256(s.encode("ascii")).hexdigest()
+
+
+def _load_token_verifiers(env: dict[str, str]) -> dict[str, str]:
+    verifiers: dict[str, str] = {}
+    tokens_file = env.get("PHOTOS_RAG_TOKENS_FILE", "").strip()
+    if tokens_file:
+        p = pathlib.Path(tokens_file).expanduser()
+        if not p.is_file():
+            raise RuntimeError(f"Missing PHOTOS_RAG_TOKENS_FILE: {p}")
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise RuntimeError("PHOTOS_RAG_TOKENS_FILE must be a JSON object")
+        for principal, raw_val in data.items():
+            pid = str(principal).strip()
+            if not pid or not isinstance(raw_val, str):
+                raise RuntimeError("Invalid principal entry in PHOTOS_RAG_TOKENS_FILE")
+            verifiers[pid] = _normalize_token_verifier(raw_val)
+
+    tokens_json = env.get("PHOTOS_RAG_TOKENS_JSON", "").strip()
+    if tokens_json:
+        data = json.loads(tokens_json)
+        if not isinstance(data, dict):
+            raise RuntimeError("PHOTOS_RAG_TOKENS_JSON must be a JSON object")
+        for principal, raw_val in data.items():
+            pid = str(principal).strip()
+            if not pid or not isinstance(raw_val, str):
+                raise RuntimeError("Invalid principal entry in PHOTOS_RAG_TOKENS_JSON")
+            verifiers[pid] = _normalize_token_verifier(raw_val)
+
+    single_tok = env.get("PHOTOS_RAG_API_TOKEN", "").strip()
+    if single_tok and not verifiers:
+        verifiers["default"] = _normalize_token_verifier(single_tok)
+
+    if not verifiers:
+        raise RuntimeError(
+            "No API tokens configured (set PHOTOS_RAG_TOKENS_FILE, PHOTOS_RAG_TOKENS_JSON, or PHOTOS_RAG_API_TOKEN)"
+        )
+    return verifiers
 
 
 @dataclass
 class AppState:
-    api_token: str = ""
+    token_verifiers: dict[str, str] = field(default_factory=dict)
     port: int = 28300
     db: PhotosDB | None = None
     thumbs: ThumbsStore | None = None
     embedder: QueryEmbedder | None = None
+    sheet_sem: asyncio.Semaphore | None = None
 
 
 STATE = AppState()
 
 
-def _verify_bearer(authorization: str | None) -> bool:
+def _verify_bearer_principal(authorization: str | None) -> str | None:
     if not authorization or not authorization.startswith("Bearer "):
-        return False
+        return None
     presented = authorization[7:].strip()
-    if not presented or not presented.isascii() or not STATE.api_token:
-        return False
-    return hmac.compare_digest(presented, STATE.api_token)
+    if not presented or not presented.isascii() or not STATE.token_verifiers:
+        return None
+    digest = hashlib.sha256(presented.encode("ascii")).hexdigest()
+    matched: str | None = None
+    for principal_id, expected_hex in STATE.token_verifiers.items():
+        if hmac.compare_digest(digest, expected_hex):
+            matched = principal_id
+    return matched
 
 
-def require_auth(authorization: str | None = Header(default=None)) -> None:
-    if not _verify_bearer(authorization):
+def _verify_bearer(authorization: str | None) -> bool:
+    return _verify_bearer_principal(authorization) is not None
+
+
+def require_auth(request: Request) -> str:
+    auth_values = request.headers.getlist("authorization")
+    if len(auth_values) != 1:
         raise HTTPException(
             status_code=401,
             detail={"code": "UNAUTHORIZED", "message": "Invalid or missing Bearer token"},
         )
+    principal = _verify_bearer_principal(auth_values[0])
+    if principal is None:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "UNAUTHORIZED", "message": "Invalid or missing Bearer token"},
+        )
+    CURRENT_PRINCIPAL.set(principal)
+    return principal
 
 
 def _require_state() -> tuple[PhotosDB, ThumbsStore, QueryEmbedder]:
@@ -1463,13 +1625,26 @@ async def _exec_contact_sheet(
     items = await asyncio.to_thread(db.get_assets_ordered, clean_uuids)
     if not items:
         return None
-    jpeg_bytes, legend = await asyncio.to_thread(
-        thumbs.render_contact_sheet,
-        items,
-        cols=cols,
-        tile_size=tile_size,
-        labels=labels,
-    )
+    sem = STATE.sheet_sem
+    if sem is not None:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=10.0)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "BUSY", "message": "Contact sheet renderer busy"},
+            ) from None
+    try:
+        jpeg_bytes, legend = await asyncio.to_thread(
+            thumbs.render_contact_sheet,
+            items,
+            cols=cols,
+            tile_size=tile_size,
+            labels=labels,
+        )
+    finally:
+        if sem is not None:
+            sem.release()
     skipped = len(raw_uuids) - len(items)
     return jpeg_bytes, legend, max(0, skipped)
 
@@ -1722,18 +1897,20 @@ def _build_mcp_http_app(
 
 
 class McpBearerAuthASGI:
-    """Constant-time Bearer token auth wrapper around Streamable HTTP /mcp."""
+    """Constant-time multi-principal Bearer token auth wrapper around Streamable HTTP /mcp."""
 
     def __init__(self, target_app: Any):
         self.target_app = target_app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        auth_val: str | None = None
-        for k, v in scope.get("headers") or ():
-            if k.lower() == b"authorization":
-                auth_val = v.decode("latin1")
-                break
-        if not _verify_bearer(auth_val):
+        t0 = time.monotonic()
+        auth_values = [
+            v.decode("latin1")
+            for k, v in (scope.get("headers") or ())
+            if k.lower() == b"authorization"
+        ]
+        principal = _verify_bearer_principal(auth_values[0]) if len(auth_values) == 1 else None
+        if principal is None:
             body = json.dumps(
                 {"detail": {"code": "UNAUTHORIZED", "message": "Invalid or missing Bearer token"}}
             ).encode("utf-8")
@@ -1748,8 +1925,27 @@ class McpBearerAuthASGI:
                 }
             )
             await send({"type": "http.response.body", "body": body})
+            log.info("audit principal=unauthorized route=/mcp status=401 ms=%.1f", (time.monotonic() - t0) * 1000.0)
             return
-        await self.target_app(scope, receive, send)
+
+        status_holder = {"code": 200}
+
+        async def _send_wrap(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                status_holder["code"] = int(message.get("status", 200))
+            await send(message)
+
+        token_ctx = CURRENT_PRINCIPAL.set(principal)
+        try:
+            await self.target_app(scope, receive, _send_wrap)
+        finally:
+            CURRENT_PRINCIPAL.reset(token_ctx)
+            log.info(
+                "audit principal=%s route=/mcp status=%d ms=%.1f",
+                principal,
+                status_holder["code"],
+                (time.monotonic() - t0) * 1000.0,
+            )
 
 
 class RootDispatcherASGI:
@@ -1777,12 +1973,19 @@ def _load_required_env() -> dict[str, str]:
         "PHOTOS_RAG_DSN",
         "PHOTOS_RAG_WALLET_DIR",
         "PHOTOS_RAG_WALLET_PASSWORD",
-        "PHOTOS_RAG_API_TOKEN",
     ]
     env = dict(os.environ)
     missing = [k for k in required if not env.get(k)]
     if missing:
         raise RuntimeError(f"Missing required environment variables: {missing}")
+    if not (
+        env.get("PHOTOS_RAG_TOKENS_FILE", "").strip()
+        or env.get("PHOTOS_RAG_TOKENS_JSON", "").strip()
+        or env.get("PHOTOS_RAG_API_TOKEN", "").strip()
+    ):
+        raise RuntimeError(
+            "Missing token configuration (set PHOTOS_RAG_TOKENS_FILE, PHOTOS_RAG_TOKENS_JSON, or PHOTOS_RAG_API_TOKEN)"
+        )
     env.setdefault("PHOTOS_RAG_PORT", "28300")
     env.setdefault("PHOTOS_RAG_THUMBS_DB", "./thumbs_safe.sqlite")
     return env
@@ -1795,26 +1998,47 @@ def create_app() -> tuple[RootDispatcherASGI, int]:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        STATE.api_token = env["PHOTOS_RAG_API_TOKEN"].strip()
+        STATE.token_verifiers = _load_token_verifiers(env)
         STATE.port = port
-        if not STATE.api_token.isascii():
-            raise RuntimeError("PHOTOS_RAG_API_TOKEN must be ASCII")
-        STATE.thumbs = ThumbsStore(env["PHOTOS_RAG_THUMBS_DB"])
-        STATE.embedder = QueryEmbedder(env.get("GEMINI_API_KEY", ""))
-        STATE.db = PhotosDB(env)
-        log.info("photos-rag-mcp initialized on port=%d gemini_configured=%s", port, STATE.embedder.configured)
-        try:
-            async with mcp_http_app.router.lifespan_context(mcp_http_app):
-                yield
-        finally:
-            if STATE.embedder:
-                await STATE.embedder.close()
-            if STATE.db:
-                STATE.db.close()
-            if STATE.thumbs:
-                STATE.thumbs.close()
+        STATE.sheet_sem = asyncio.Semaphore(2)
+        async with AsyncExitStack() as stack:
+            STATE.thumbs = ThumbsStore(env["PHOTOS_RAG_THUMBS_DB"])
+            stack.callback(STATE.thumbs.close)
+            STATE.embedder = QueryEmbedder(env.get("GEMINI_API_KEY", ""))
+            stack.push_async_callback(STATE.embedder.close)
+            STATE.db = PhotosDB(env)
+            stack.callback(STATE.db.close)
+            log.info(
+                "photos-rag-mcp initialized on port=%d principals=%d gemini_configured=%s",
+                port,
+                len(STATE.token_verifiers),
+                STATE.embedder.configured,
+            )
+            await stack.enter_async_context(mcp_http_app.router.lifespan_context(mcp_http_app))
+            yield
+            log.info("photos-rag-mcp shutdown starting")
+        log.info("photos-rag-mcp shutdown complete")
 
-    app = FastAPI(title="photos-rag-mcp", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="photos-rag-mcp", version="1.1.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _audit_middleware(request: Request, call_next: Any) -> Response:
+        if not request.url.path.startswith("/v1/"):
+            return await call_next(request)
+        t0 = time.monotonic()
+        tok = CURRENT_PRINCIPAL.set("anonymous")
+        try:
+            resp = await call_next(request)
+            log.info(
+                "audit principal=%s route=%s status=%d ms=%.1f",
+                CURRENT_PRINCIPAL.get(),
+                request.url.path.rsplit("/", 1)[0] if request.url.path.count("/") >= 4 else request.url.path,
+                resp.status_code,
+                (time.monotonic() - t0) * 1000.0,
+            )
+            return resp
+        finally:
+            CURRENT_PRINCIPAL.reset(tok)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -1955,7 +2179,8 @@ def create_app() -> tuple[RootDispatcherASGI, int]:
             content=img_bytes,
             media_type=mime,
             headers={
-                "Cache-Control": "private, max-age=3600",
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
                 "ETag": f'"{etag}"',
             },
         )
@@ -1981,7 +2206,10 @@ def create_app() -> tuple[RootDispatcherASGI, int]:
         return Response(
             content=jpeg_bytes,
             media_type="image/jpeg",
-            headers={"Cache-Control": "private, max-age=600"},
+            headers={
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.get("/v1/photos/similar/{uuid}", dependencies=[Depends(require_auth)])
@@ -2042,6 +2270,12 @@ def _bind_loopback(port: int) -> list[socket.socket]:
 
 
 def main() -> None:
+    try:
+        faulthandler.enable(all_threads=True)
+        if hasattr(signal, "SIGUSR2"):
+            faulthandler.register(signal.SIGUSR2, all_threads=True)
+    except (AttributeError, ValueError, RuntimeError):
+        pass
     asgi_app, port = create_app()
     socks = _bind_loopback(port)
     try:
@@ -2049,6 +2283,7 @@ def main() -> None:
             asgi_app,
             log_level="warning",
             proxy_headers=False,
+            timeout_graceful_shutdown=15,
         )
         server = uvicorn.Server(config)
         server.run(sockets=socks)
