@@ -1,0 +1,28 @@
+# Example Caddy reverse-proxy block restricting /photos-rag/* to trusted Tailnet peers.
+# Replace hostnames and client IPs with your own values.
+
+https://your-host.example.ts.net {
+    encode zstd gzip
+
+    # BEGIN managed photos-rag route
+    @photos_rag_path path /photos-rag /photos-rag/*
+    handle @photos_rag_path {
+        @photos_rag_peers remote_ip <CLIENT_TAILNET_IP_1> <CLIENT_TAILNET_IP_2>
+        handle @photos_rag_peers {
+            request_body {
+                max_size 256KB
+            }
+            uri strip_prefix /photos-rag
+            reverse_proxy http://127.0.0.1:28300 {
+                flush_interval -1
+                transport http {
+                    response_header_timeout 60s
+                }
+            }
+        }
+        handle {
+            respond "Forbidden" 403
+        }
+    }
+    # END managed photos-rag route
+}

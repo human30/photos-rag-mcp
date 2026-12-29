@@ -1,0 +1,17 @@
+[Unit]
+Description=Zero-PHI Multimodal Photo Archive Hybrid RAG & MCP Server
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/photos-rag-mcp
+EnvironmentFile=/path/to/photos_rag.env
+ExecStart=/path/to/.venv/bin/python /path/to/photos-rag-mcp/server.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=1G
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,170 @@
+# photos-rag-mcp
+
+[한국어 문서 (Korean README)](README.ko.md)
+
+Zero-PHI, fail-closed **Multimodal Photo Archive Hybrid RAG & MCP Server** backed by **Oracle AI Database (23ai/26ai)**, **Gemini Embedding 2 (`1536d`)**, and a pre-packed read-only **SQLite WebP thumbnail store**.
+
+Designed for autonomous AI agents (Antigravity, Claude Code, Codex, Hermes Agent, etc.) to search a personal photo archive by natural language, **visually inspect candidate contact sheets**, expand similar shots, and retrieve metadata + image bytes + optional Google Drive original download links.
+
+## Architecture
+
+```text
+AI Agent (MCP Streamable HTTP /mcp  or  REST /v1/photos/*)
+        │  Bearer Auth + Reverse Proxy Peer Allowlist
+        ▼
+photos-rag-mcp (FastAPI + MCPServer, 127.0.0.1:28300)
+   ├── Oracle AI Database (23ai/26ai, mTLS)
+   │     ├── PHOTO_ASSET   (metadata, captions, OCR, transcripts, albums, Drive IDs)
+   │     │     └── IDX_PHOTO_ASSET_SEARCH_DOC (Oracle Text KOREAN_MORPH_LEXER)
+   │     └── PHOTO_VECTOR  (txt_emb + img_emb VECTOR(1536, FLOAT32), Exact / disk IVF)
+   ├── Gemini Embedding 2  (live query vector, 2.5s timeout, 512 LRU, sparse fallback)
+   └── thumbs_safe.sqlite  (read-only 1024px EXIF-stripped WebP pack)
+```
+
+### 3-Way Hybrid RRF Search
+Queries combine up to three ranked lists via Reciprocal Rank Fusion (`k = 60`, top 60 per branch):
+1. **Sparse lexical**: Oracle Text `CONTAINS(search_doc, ...)` with `KOREAN_MORPH_LEXER`
+2. **Dense text**: `VECTOR_DISTANCE(txt_emb, :qvec, COSINE)`
+3. **Dense image**: `VECTOR_DISTANCE(img_emb, :qvec, COSINE)`
+
+If `GEMINI_API_KEY` is unset, times out (`2.5s`), or returns an error, the server falls back automatically to Oracle Text sparse search. Zero-norm vectors are explicitly rejected before cosine evaluation.
+
+## MCP Tools (5)
+
+| Tool | Purpose |
+|------|---------|
+| `photo_search` | Hybrid/sparse/semantic search with optional filters (`media_type`, `year`, `year_min`/`year_max`, `month`, `is_favorite`, `album`, `person`, `cat`, `admin_region`, `scene`, `mood`, `season`, `min_quality`, `has_gps`). |
+| `photo_contact_sheet` | Builds a labeled JPEG grid (`ImageContent`, up to 24 UUIDs) so agents can visually verify candidate matches in one call. |
+| `photo_similar` | Finds visually/semantically similar assets using an anchor UUID's stored `img_emb` / `txt_emb` vector. |
+| `photo_get` | Returns full metadata (caption, keywords, OCR, transcript, audio events, GPS, quality, Google Drive links). Set `include_image=True` to attach JPEG image bytes. |
+| `photo_stats` | Archive totals, breakdown by media type/year, favorites, GPS coverage, Google Drive sync count, and `PHOTO_SYNC_META`. |
+
+## REST Endpoints
+
+All endpoints except `GET /health` require `Authorization: Bearer <PHOTOS_RAG_API_TOKEN>`.
+
+- `GET /health`
+- `GET /v1/photos/search?q=...&limit=20&mode=hybrid`
+- `GET /v1/photos/asset/{uuid}`
+- `GET /v1/photos/thumb/{uuid}?format=webp|jpeg|png&max_side=1024`
+- `GET /v1/photos/contact-sheet?uuids=u1,u2,...&cols=4&tile_size=384`
+- `GET /v1/photos/similar/{uuid}?limit=20&modality=image`
+- `GET /v1/photos/stats`
+
+## Security Model (Zero-PHI, Fail-Closed)
+
+- **No raw ingestion**: Only pre-vetted, EXIF-stripped SAFE records and thumbnails should be loaded into `PHOTO_ASSET`, `PHOTO_VECTOR`, and `thumbs_safe.sqlite`.
+- **Fail-closed UUID checks**: Every lookup validates strict UUID format, verifies membership in `PHOTO_ASSET` (even for thumbnail fetches), and returns `404` for invalid or absent UUIDs without leaking status.
+- **Constant-time Bearer auth**: All MCP and REST routes (except `/health`) verify tokens with `hmac.compare_digest`.
+- **Loopback bind + DNS rebinding protection**: Binds strictly to `127.0.0.1` (`PHOTOS_RAG_PORT`) and checks `Host` headers against loopback + `PHOTOS_RAG_ALLOWED_HOSTS` + host parsed from `PHOTOS_RAG_PUBLIC_BASE`.
+- **No secrets in code**: All database credentials, wallet paths, API tokens, and public URLs come from environment variables.
+
+## Deployment
+
+### 1. Install dependencies
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+### 2. Configure environment
+Copy `.env.example` to `.env` (or pass `--env-file /path/to/photos_rag.env`, `chmod 600`):
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+### 3. Initialize Oracle schema & load bundle
+```bash
+.venv/bin/python init_schema.py --env-file /path/to/photos_rag.env
+.venv/bin/python load_from_bundle.py --bundle-dir /path/to/bundle --env-file /path/to/photos_rag.env
+```
+
+Expected bundle directory contents:
+- `assets.jsonl` — one JSON object per asset (`uuid`, `media_type`, metadata, `search_doc`, optional `gdrive_orig_id`, `gdrive_thumb_pack_id`, `thumb_sha256`)
+- `txt_emb.f16.npy` — `(N, 1536)` float16 L2-normalized text embeddings
+- `img_emb.f16.npy` — `(N, 1536)` float16 L2-normalized image embeddings
+- `uuids.json` — length-`N` JSON array of uppercase UUID strings matching matrix row order
+- `meta.json` — JSON metadata persisted into `PHOTO_SYNC_META` (optionally including `quarantined_uuids` for an explicit loader safety check)
+
+`thumbs_safe.sqlite` schema:
+```sql
+CREATE TABLE thumbs (
+    uuid TEXT PRIMARY KEY,
+    webp BLOB NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    source_tier TEXT NOT NULL
+);
+```
+
+### 4. Run server (systemd + Caddy)
+See templates in [`deploy/photos-rag-mcp.service.example`](deploy/photos-rag-mcp.service.example) and [`deploy/Caddyfile.example`](deploy/Caddyfile.example).
+
+## MCP Client Configuration Examples
+
+### Antigravity (`~/.gemini/config/mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "photos-rag": {
+      "serverUrl": "https://photos-rag.example.com/photos-rag/mcp",
+      "disabled": false,
+      "headers": {
+        "Authorization": "Bearer <PHOTOS_RAG_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### Claude Code (`~/.claude.json`)
+```json
+{
+  "mcpServers": {
+    "photos-rag": {
+      "type": "http",
+      "url": "https://photos-rag.example.com/photos-rag/mcp",
+      "headers": {
+        "Authorization": "Bearer <PHOTOS_RAG_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.photos-rag]
+url = "https://photos-rag.example.com/photos-rag/mcp"
+bearer_token_env_var = "PHOTOS_RAG_API_TOKEN"
+```
+
+### Hermes Agent (`~/.hermes/config.yaml`)
+```yaml
+mcp_servers:
+  photos-rag:
+    url: https://photos-rag.example.com/photos-rag/mcp
+    headers:
+      Authorization: Bearer <PHOTOS_RAG_API_TOKEN>
+    timeout: 60
+    tools:
+      prompts: false
+      resources: false
+    sampling:
+      enabled: false
+    enabled: true
+```
+
+## Testing
+
+```bash
+python3 -m py_compile server.py init_schema.py load_from_bundle.py
+pytest tests/
+```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

@@ -1,0 +1,35 @@
+# Secrets & environment
+.env
+*.env
+!.env.example
+wallet/
+*_wallet/
+
+# Databases, vectors & media packs
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.npy
+*.faiss
+*.webp
+*.jpg
+*.jpeg
+*.png
+*.heic
+
+# Python & tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & backups
+.DS_Store
+*.bak
+*.bak*
+*.orig
