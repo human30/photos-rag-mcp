@@ -41,6 +41,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from photos_rag_common import __version__
+from photos_rag_common import normalize_uuid as _normalize_uuid
+
 # Return CLOB columns directly as Python str instead of LOB locators.
 oracledb.defaults.fetch_lobs = False
 
@@ -50,10 +53,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("photos-rag-mcp")
 
-# Strict UUID regex (8-4-4-4-12 hex), uppercase after normalization.
-UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
-)
 # Reserved / operator words that can break Oracle Text CONTAINS syntax.
 CTX_RESERVED = frozenset(
     {
@@ -101,6 +100,8 @@ INDEX_TTL_S = 60.0
 STATS_TTL_S = 60.0
 THUMBS_COUNT_TTL_S = 300.0
 DEFAULT_PUBLIC_BASE = ""
+SPARSE_MODES = ("text", "sparse")
+SEARCH_MODES = ("hybrid", *SPARSE_MODES, "dense", "vector", "vector_txt", "vector_img")
 
 FONT_CANDIDATES = (
     "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
@@ -128,13 +129,12 @@ FULL_COLS = (
 )
 
 
-def _normalize_uuid(raw: str | None) -> str | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    s = raw.strip()
-    if not UUID_RE.match(s):
-        return None
-    return s.upper()
+def normalize_search_mode(raw: str | None) -> str:
+    """Canonicalize a REST/MCP search mode; blank means hybrid, unknown raises ValueError."""
+    mode = (raw or "").strip().lower() or "hybrid"
+    if mode not in SEARCH_MODES:
+        raise ValueError(f"Unsupported mode; use one of: {', '.join(SEARCH_MODES)}")
+    return mode
 
 
 def _parse_albums(raw: Any) -> list[str]:
@@ -903,9 +903,7 @@ class PhotosDB:
         has_gps: bool | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(100, int(limit)))
-        mode_low = (mode or "hybrid").strip().lower()
-        if mode_low not in ("hybrid", "text", "sparse", "dense", "vector", "vector_txt", "vector_img"):
-            raise ValueError("Unsupported mode")
+        mode_low = normalize_search_mode(mode)
 
         eff_year, eff_media, hints = extract_gentle_hints(
             query,
@@ -932,14 +930,20 @@ class PhotosDB:
             has_gps=has_gps,
         )
 
-        use_text = mode_low in ("hybrid", "text", "sparse")
+        # Any vector-capable mode degrades to sparse search when the query has no embedding.
+        vector_unavailable = (
+            mode_low not in SPARSE_MODES and qvec is None and bool((query or "").strip())
+        )
+        use_text = mode_low in ("hybrid", *SPARSE_MODES) or vector_unavailable
         use_txt_vec = mode_low in ("hybrid", "dense", "vector", "vector_txt") and qvec is not None
         use_img_vec = mode_low in ("hybrid", "dense", "vector", "vector_img") and qvec is not None
 
         idx = self.refresh_indexes(force=False)
         warnings: list[str] = []
-        if embed_warning and mode_low not in ("text", "sparse"):
+        if embed_warning and mode_low not in SPARSE_MODES:
             warnings.append(embed_warning)
+        if vector_unavailable and mode_low != "hybrid":
+            warnings.append("vector_unavailable_sparse_fallback")
 
         branch_ranks: dict[str, list[tuple[str, float]]] = {}
         branches_used: list[str] = []
@@ -1117,7 +1121,7 @@ class PhotosDB:
             retrieval_mode = "sparse_only"
         else:
             retrieval_mode = "empty"
-        degraded = bool(embed_warning and mode_low not in ("text", "sparse"))
+        degraded = vector_unavailable or bool(embed_warning and mode_low not in SPARSE_MODES)
         return {
             "query": query,
             "mode_requested": mode_low,
@@ -1528,7 +1532,9 @@ def require_auth(request: Request) -> str:
             status_code=401,
             detail={"code": "UNAUTHORIZED", "message": "Invalid or missing Bearer token"},
         )
-    CURRENT_PRINCIPAL.set(principal)
+    # A ContextVar set here (threadpool copy) would never reach the audit middleware;
+    # request.state lives in the shared ASGI scope.
+    request.state.principal = principal
     return principal
 
 
@@ -1569,11 +1575,12 @@ async def _exec_search(
     has_gps: bool | None = None,
     mode: str = "hybrid",
 ) -> dict[str, Any]:
+    # Reject bad modes before the query can reach the paid embedding API.
+    mode_low = normalize_search_mode(mode)
     db, _, embedder = _require_state()
-    mode_low = (mode or "hybrid").strip().lower()
     qvec: array.array | None = None
     embed_warn: str | None = None
-    if mode_low not in ("text", "sparse") and (query or "").strip():
+    if mode_low not in SPARSE_MODES and (query or "").strip():
         qvec, embed_warn = await embedder.embed(query)
     import asyncio
 
@@ -2019,26 +2026,23 @@ def create_app() -> tuple[RootDispatcherASGI, int]:
             log.info("photos-rag-mcp shutdown starting")
         log.info("photos-rag-mcp shutdown complete")
 
-    app = FastAPI(title="photos-rag-mcp", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="photos-rag-mcp", version=__version__, lifespan=lifespan)
 
     @app.middleware("http")
     async def _audit_middleware(request: Request, call_next: Any) -> Response:
         if not request.url.path.startswith("/v1/"):
             return await call_next(request)
         t0 = time.monotonic()
-        tok = CURRENT_PRINCIPAL.set("anonymous")
-        try:
-            resp = await call_next(request)
-            log.info(
-                "audit principal=%s route=%s status=%d ms=%.1f",
-                CURRENT_PRINCIPAL.get(),
-                request.url.path.rsplit("/", 1)[0] if request.url.path.count("/") >= 4 else request.url.path,
-                resp.status_code,
-                (time.monotonic() - t0) * 1000.0,
-            )
-            return resp
-        finally:
-            CURRENT_PRINCIPAL.reset(tok)
+        request.state.principal = "anonymous"
+        resp = await call_next(request)
+        log.info(
+            "audit principal=%s route=%s status=%d ms=%.1f",
+            request.state.principal,
+            request.url.path.rsplit("/", 1)[0] if request.url.path.count("/") >= 4 else request.url.path,
+            resp.status_code,
+            (time.monotonic() - t0) * 1000.0,
+        )
+        return resp
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

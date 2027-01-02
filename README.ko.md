@@ -27,7 +27,9 @@ photos-rag-mcp (FastAPI + MCPServer, 127.0.0.1:28300)
 2. **텍스트 임베딩**: `VECTOR_DISTANCE(txt_emb, :qvec, COSINE)`
 3. **이미지 임베딩**: `VECTOR_DISTANCE(img_emb, :qvec, COSINE)`
 
-`GEMINI_API_KEY`가 없거나 타임아웃(`2.5s`)·오류가 발생하면 자동으로 Oracle Text 키워드 검색으로 폴백합니다. 영벡터(zero-norm)는 코사인 계산 전 명시적으로 차단합니다.
+`mode`는 `hybrid`(기본값), `text`/`sparse`, `dense`/`vector`(두 벡터 분기 모두), `vector_txt`, `vector_img`를 지원합니다. 그 외 값은 임베딩 API를 호출하기 전에 `400`으로 거부합니다.
+
+`GEMINI_API_KEY`가 없거나 임베딩 호출이 타임아웃(`2.5s`)·오류로 실패하면, 벡터 전용 모드를 포함해 질의 벡터가 필요한 **모든** 모드가 Oracle Text 키워드 검색으로 폴백합니다. 이때 응답에는 `"degraded": true`와 `warnings` 사유가 포함되며, 벡터 전용 모드는 `vector_unavailable_sparse_fallback`도 추가합니다. 영벡터(zero-norm)는 계산에 쓰지 않습니다. 질의 임베딩이 영벡터면 동일하게 폴백하고, 텍스트·이미지 임베딩에 영벡터 행이 있는 번들은 로더가 거부합니다.
 
 ## MCP 도구 (5종)
 
@@ -62,12 +64,17 @@ photos-rag-mcp (FastAPI + MCPServer, 127.0.0.1:28300)
 
 ## 배포 방법
 
-1. 가상환경 생성 및 설치: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
+1. 가상환경 생성 및 설치(**Python 3.11 이상** 필요): `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
 2. 환경파일 작성: `cp .env.example .env && chmod 600 .env` (또는 `--env-file /path/to/photos_rag.env`)
 3. 스키마 초기화: `.venv/bin/python init_schema.py --env-file /path/to/photos_rag.env`
 4. 번들 적재: `.venv/bin/python load_from_bundle.py --bundle-dir /path/to/bundle --env-file /path/to/photos_rag.env`
    - 필수 파일: `assets.jsonl`, `txt_emb.f16.npy`, `img_emb.f16.npy`, `uuids.json`, `meta.json`
-5. 실행 및 프록시 설정: [`deploy/photos-rag-mcp.service.example`](deploy/photos-rag-mcp.service.example), [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 참고.
+   - UUID는 대문자 표준형으로 정규화하며, 형식 오류·중복은 거부합니다. `is_favorite`는 `true/false`, `1/0`, `yes/no`, `y/n`, `t/f`, `on/off`만 허용하고, 누락·빈 값은 즐겨찾기 아님으로 처리합니다.
+   - `--dry-run`으로 Oracle 접속 없이 번들만 검증할 수 있습니다.
+   - 사진·벡터·메타데이터는 단일 트랜잭션으로 교체합니다. 커밋 전에 실패하면 기존 데이터로 롤백되고 외래키와 정상 인덱스도 그대로 유지됩니다. 두 데이터셋이 잠시 공존할 undo·테이블스페이스 여유가 필요합니다.
+   - 인덱스 갱신·통계·벤치마크는 커밋 후 실행합니다. 이 단계(post-load maintenance)가 실패하면 새 데이터는 이미 반영된 상태이므로 원인을 해결하고 다시 실행하세요. IVF 인덱스는 이 단계에서 삭제 후 필요 시 재생성하며, 그동안은 exact 벡터 검색을 사용합니다.
+   - `PHOTO_SYNC_META`는 로더 전용 테이블입니다. 적재할 때마다 **모든** 행을 현재 `meta.json` 키와 `loaded_row_count`, `loaded_at_utc`로 교체하므로 다른 키를 저장하지 마세요.
+5. 실행 및 프록시 설정: [`deploy/photos-rag-mcp.service.example`](deploy/photos-rag-mcp.service.example), [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 참고. Caddy 템플릿은 `/photos-rag` 경로로 서비스하므로 `PHOTOS_RAG_PUBLIC_BASE`에도 이 경로를 포함해야 합니다.
 
 ## 에이전트 연동 예시
 
@@ -126,9 +133,12 @@ mcp_servers:
 
 ## 테스트
 
+단위 테스트는 Oracle DB·네트워크·API 키 없이 실행됩니다. 위에서 만든 가상환경(Python 3.11 이상)을 사용하세요.
+
 ```bash
-python3 -m py_compile server.py init_schema.py load_from_bundle.py
-pytest tests/
+.venv/bin/pip install "pytest>=8.0"
+.venv/bin/python -m py_compile photos_rag_common.py server.py init_schema.py load_from_bundle.py
+.venv/bin/python -m pytest tests/
 ```
 
 ## 라이선스

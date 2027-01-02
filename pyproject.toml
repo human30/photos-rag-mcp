@@ -1,6 +1,6 @@
 [project]
 name = "photos-rag-mcp"
-version = "0.1.0"
+version = "1.1.0"
 description = "Zero-PHI multimodal Photo Archive Hybrid RAG & MCP server (Oracle AI Database 23ai/26ai + Gemini Embedding 2 + WebP thumbnail pack)"
 readme = "README.md"
 license = { text = "MIT" }
