@@ -1,5 +1,6 @@
 # Example Caddy reverse-proxy block restricting /photos-rag/* to trusted Tailnet peers.
 # Replace hostnames and client IPs with your own values.
+# Set PHOTOS_RAG_PUBLIC_BASE=https://<this host>/photos-rag so generated thumb_url links match.
 
 https://your-host.example.ts.net {
     encode zstd gzip

@@ -27,7 +27,9 @@ Queries combine up to three ranked lists via Reciprocal Rank Fusion (`k = 60`, t
 2. **Dense text**: `VECTOR_DISTANCE(txt_emb, :qvec, COSINE)`
 3. **Dense image**: `VECTOR_DISTANCE(img_emb, :qvec, COSINE)`
 
-If `GEMINI_API_KEY` is unset, times out (`2.5s`), or returns an error, the server falls back automatically to Oracle Text sparse search. Zero-norm vectors are explicitly rejected before cosine evaluation.
+`mode` accepts `hybrid` (default), `text`/`sparse`, `dense`/`vector` (both vector branches), `vector_txt`, or `vector_img`. Any other value is rejected (`400`) before the embedding API is called.
+
+If `GEMINI_API_KEY` is unset, or the embedding call times out (`2.5s`) or fails, **every** mode that needs a query vector, including the vector-only modes, falls back to Oracle Text sparse search. Such responses carry `"degraded": true` and the reason in `warnings` (vector-only modes also add `vector_unavailable_sparse_fallback`). Zero-norm vectors are never evaluated: a zero-norm query embedding triggers the same fallback, and the loader rejects any bundle containing a zero-norm text or image row.
 
 ## MCP Tools (5)
 
@@ -63,6 +65,7 @@ All endpoints except `GET /health` require `Authorization: Bearer <PHOTOS_RAG_AP
 ## Deployment
 
 ### 1. Install dependencies
+Requires **Python 3.11+** (check with `python3 --version`).
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
@@ -82,16 +85,22 @@ chmod 600 .env
 ```
 
 Expected bundle directory contents:
-- `assets.jsonl` — one JSON object per asset (`uuid`, `media_type`, metadata, `search_doc`, optional `gdrive_orig_id`, `gdrive_thumb_pack_id`, `thumb_sha256`)
-- `txt_emb.f16.npy` — `(N, 1536)` float16 L2-normalized text embeddings
-- `img_emb.f16.npy` — `(N, 1536)` float16 L2-normalized image embeddings
-- `uuids.json` — length-`N` JSON array of uppercase UUID strings matching matrix row order
+- `assets.jsonl` — one JSON object per asset (`uuid`, `media_type`, metadata, `search_doc`, optional `is_favorite`, `gdrive_orig_id`, `gdrive_thumb_pack_id`, `thumb_sha256`)
+- `txt_emb.f16.npy` — `(N, 1536)` float16 L2-normalized text embeddings (no zero-norm rows)
+- `img_emb.f16.npy` — `(N, 1536)` float16 L2-normalized image embeddings (no zero-norm rows)
+- `uuids.json` — length-`N` JSON array of UUID strings matching matrix row order
 - `meta.json` — JSON metadata persisted into `PHOTO_SYNC_META` (optionally including `quarantined_uuids` for an explicit loader safety check)
+
+UUIDs in all three places (assets, matrix manifest, quarantine list) are normalized to canonical uppercase; malformed or duplicate values are rejected. `is_favorite` accepts `true/false`, `1/0`, `yes/no`, `y/n`, `t/f`, `on/off` (as JSON values or strings); missing or blank means not a favorite, and anything else is rejected. Use `--dry-run` to validate a bundle without connecting to Oracle.
+
+**Reload behavior.** Assets, vectors, and metadata are replaced in a single Oracle transaction. Searches keep seeing the previous archive until row counts are verified and the transaction commits; any earlier failure rolls back to it with the foreign key and healthy indexes still in place. Allow enough undo and tablespace for both datasets to coexist briefly. Index refresh, optimizer statistics, and benchmarks run after the commit, so if the loader reports a *post-load maintenance* failure the new archive is already live: fix the cause and rerun. IVF indexes are dropped and rebuilt in this phase, and exact vector search is used meanwhile.
+
+`PHOTO_SYNC_META` is owned by the loader. Each load replaces **all** of its rows with the keys of the current `meta.json` plus `loaded_row_count` and `loaded_at_utc`, so do not store unrelated keys there.
 
 `thumbs_safe.sqlite` schema:
 ```sql
 CREATE TABLE thumbs (
-    uuid TEXT PRIMARY KEY,
+    uuid TEXT PRIMARY KEY,  -- canonical uppercase UUID
     webp BLOB NOT NULL,
     width INTEGER NOT NULL,
     height INTEGER NOT NULL,
@@ -102,7 +111,7 @@ CREATE TABLE thumbs (
 ```
 
 ### 4. Run server (systemd + Caddy)
-See templates in [`deploy/photos-rag-mcp.service.example`](deploy/photos-rag-mcp.service.example) and [`deploy/Caddyfile.example`](deploy/Caddyfile.example).
+See templates in [`deploy/photos-rag-mcp.service.example`](deploy/photos-rag-mcp.service.example) and [`deploy/Caddyfile.example`](deploy/Caddyfile.example). The Caddy template serves the app under `/photos-rag` and strips that prefix, so `PHOTOS_RAG_PUBLIC_BASE` must include it for generated `thumb_url` links to work.
 
 ## MCP Client Configuration Examples
 
@@ -161,9 +170,12 @@ mcp_servers:
 
 ## Testing
 
+The unit tests are offline: no Oracle database, network, or API key is needed. Using the virtual environment from step 1 (Python 3.11+):
+
 ```bash
-python3 -m py_compile server.py init_schema.py load_from_bundle.py
-pytest tests/
+.venv/bin/pip install "pytest>=8.0"
+.venv/bin/python -m py_compile photos_rag_common.py server.py init_schema.py load_from_bundle.py
+.venv/bin/python -m pytest tests/
 ```
 
 ## License

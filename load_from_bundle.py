@@ -16,11 +16,19 @@ from typing import Any
 import numpy as np
 import oracledb
 
+from photos_rag_common import normalize_uuid, parse_bool
+
 EXPECTED_DIM = 1536
+MIN_VECTOR_NORM = 1e-8  # same cutoff as server._normalize_vector
 BATCH_SIZE = 500
 LEXER_NAME = "PHOTOS_KR_LEXER"
 TEXT_INDEX_NAME = "IDX_PHOTO_ASSET_SEARCH_DOC"
+IVF_INDEX_NAMES = {
+    "txt_emb": "IDX_PHOTO_VECTOR_TXT_IVF",
+    "img_emb": "IDX_PHOTO_VECTOR_IMG_IVF",
+}
 FK_NAME = "FK_PHOTO_VECTOR_ASSET"
+META_KEY_MAX_BYTES = 128
 EXACT_P50_IVF_THRESHOLD_MS = 450.0
 
 ASSET_COLS = [
@@ -131,20 +139,37 @@ def load_env(path: pathlib.Path | None = None) -> dict[str, str]:
     return env
 
 
-def index_exists(cur: oracledb.Cursor, name: str) -> bool:
+def index_usable(cur: oracledb.Cursor, name: str) -> bool | None:
+    """Return None if the index is absent, else whether it is fully VALID."""
     cur.execute(
-        "SELECT COUNT(*) FROM user_indexes WHERE index_name = :i",
+        "SELECT status, domidx_status, domidx_opstatus FROM user_indexes WHERE index_name = :i",
         i=name.upper(),
     )
-    return int(cur.fetchone()[0]) > 0
+    row = cur.fetchone()
+    if row is None:
+        return None
+    status, dom_status, dom_opstatus = row
+    return (
+        status == "VALID"
+        and dom_status in (None, "VALID")
+        and dom_opstatus in (None, "VALID")
+    )
 
 
-def constraint_exists(cur: oracledb.Cursor, name: str) -> bool:
+def drop_index(cur: oracledb.Cursor, name: str) -> None:
+    force = " FORCE" if name == TEXT_INDEX_NAME else ""
+    cur.execute(f"DROP INDEX {name}{force}")
+    print(f"DROPPED_INDEX: {name}")
+
+
+def constraint_status(cur: oracledb.Cursor, name: str) -> str | None:
+    """Return ENABLED/DISABLED, or None if the constraint is absent."""
     cur.execute(
-        "SELECT COUNT(*) FROM user_constraints WHERE constraint_name = :c",
+        "SELECT status FROM user_constraints WHERE constraint_name = :c",
         c=name.upper(),
     )
-    return int(cur.fetchone()[0]) > 0
+    row = cur.fetchone()
+    return str(row[0]) if row else None
 
 
 def truncate_utf8_bytes(s: str, max_bytes: int) -> str:
@@ -172,15 +197,20 @@ def coerce_float(val: Any, col: str, uuid_val: str) -> float | None:
     return f
 
 
+def coerce_bool(val: Any, col: str, uuid_val: str) -> bool:
+    """Absent (None/blank) is False; ambiguous values are rejected."""
+    try:
+        return bool(parse_bool(val))
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid boolean for {col} uuid={uuid_val}: {val!r}") from exc
+
+
 def coerce_row(
     rec: dict[str, Any], trunc_counts: dict[str, int]
 ) -> tuple[Any, ...]:
-    uuid_val = rec.get("uuid")
-    if not isinstance(uuid_val, str) or not uuid_val.strip():
-        raise RuntimeError(f"Missing or invalid uuid in asset row: {uuid_val!r}")
-    uuid_val = uuid_val.strip()
-    if len(uuid_val) > 36:
-        raise RuntimeError(f"uuid exceeds 36 chars: {uuid_val!r}")
+    uuid_val = normalize_uuid(rec.get("uuid"))
+    if uuid_val is None:
+        raise RuntimeError(f"Missing or malformed uuid in asset row: {rec.get('uuid')!r}")
 
     out: list[Any] = []
     for col in ASSET_COLS:
@@ -198,7 +228,7 @@ def coerce_row(
             out.append(s)
             continue
         if col == "is_favorite":
-            out.append(1 if rec.get("is_favorite") else 0)
+            out.append(1 if coerce_bool(rec.get(col), col, uuid_val) else 0)
             continue
         if col == "albums_json":
             raw = rec.get("albums_json")
@@ -257,7 +287,8 @@ def to_f32_array(row_f16: np.ndarray) -> array.array:
     return arr
 
 
-def validate_vectors(name: str, mat: np.ndarray, expected_n: int) -> int:
+def validate_vectors(name: str, mat: np.ndarray, expected_n: int) -> None:
+    """Reject wrong shape/dtype, NaN/Inf, and zero-norm rows (cosine distance is undefined)."""
     if mat.ndim != 2:
         raise RuntimeError(f"{name} must be 2D, got shape={mat.shape}")
     if mat.shape[0] != expected_n:
@@ -271,15 +302,44 @@ def validate_vectors(name: str, mat: np.ndarray, expected_n: int) -> int:
     if mat.dtype not in (np.float16, np.float32):
         raise RuntimeError(f"{name} unexpected dtype: {mat.dtype}")
 
-    zero_norm_count = 0
+    zero_rows: list[int] = []
     chunk = 4096
     for start in range(0, expected_n, chunk):
         sl = mat[start : start + chunk]
         if not bool(np.isfinite(sl).all()):
             raise RuntimeError(f"{name} contains NaN/Inf in rows [{start}, {start + len(sl)})")
-        norms = np.linalg.norm(sl.astype(np.float32), axis=1)
-        zero_norm_count += int(np.sum(norms == 0.0))
-    return zero_norm_count
+        norms = np.linalg.norm(sl.astype(np.float64), axis=1)
+        zero_rows.extend(int(i) + start for i in np.flatnonzero(norms < MIN_VECTOR_NORM))
+    if zero_rows:
+        raise RuntimeError(
+            f"{name} contains {len(zero_rows)} zero-norm row(s); first row indexes: {zero_rows[:10]}"
+        )
+
+
+def canonical_uuid_list(raw: Any, source: str) -> list[str]:
+    if not isinstance(raw, list):
+        raise RuntimeError(f"{source} must be a JSON list of UUID strings")
+    out: list[str] = []
+    for i, val in enumerate(raw):
+        u = normalize_uuid(val)
+        if u is None:
+            raise RuntimeError(f"{source} contains a malformed UUID at index {i}: {val!r}")
+        out.append(u)
+    return out
+
+
+def build_meta_items(meta: dict[str, Any], row_count: int) -> list[tuple[str, str]]:
+    """Flatten meta.json plus loader-generated keys (which win) into PHOTO_SYNC_META rows."""
+    items: dict[str, str] = {}
+    for key, val in meta.items():
+        if not key or len(key.encode("utf-8")) > META_KEY_MAX_BYTES:
+            raise RuntimeError(
+                f"meta.json key must be 1..{META_KEY_MAX_BYTES} UTF-8 bytes: {key[:64]!r}"
+            )
+        items[key] = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+    items["loaded_row_count"] = str(row_count)
+    items["loaded_at_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return list(items.items())
 
 
 def load_and_validate_bundle(
@@ -310,15 +370,13 @@ def load_and_validate_bundle(
     quarantined_set: set[str] = set()
     for qkey in ("quarantined_uuids", "quarantine_uuids", "quarantined"):
         qval = meta.get(qkey)
-        if isinstance(qval, list):
-            quarantined_set.update(str(x).strip() for x in qval if x)
+        # "quarantined" may also be a plain summary count, so only its list form is a UUID list.
+        if qval is None or (qkey == "quarantined" and not isinstance(qval, list)):
+            continue
+        quarantined_set.update(canonical_uuid_list(qval, f"meta.json {qkey}"))
 
     raw_uuids = json.loads((bundle_dir / "uuids.json").read_text(encoding="utf-8"))
-    if not isinstance(raw_uuids, list) or not all(
-        isinstance(u, str) and u.strip() for u in raw_uuids
-    ):
-        raise RuntimeError("uuids.json must be a JSON list of non-empty strings")
-    uuids = [u.strip() for u in raw_uuids]
+    uuids = canonical_uuid_list(raw_uuids, "uuids.json")
     n = len(uuids)
     if n == 0:
         raise RuntimeError("Bundle contains 0 UUIDs")
@@ -346,15 +404,16 @@ def load_and_validate_bundle(
             rec = json.loads(s)
             if not isinstance(rec, dict):
                 raise RuntimeError(f"assets.jsonl line {line_no} is not a JSON object")
-            u = rec.get("uuid")
-            if not isinstance(u, str) or not u.strip():
-                raise RuntimeError(f"assets.jsonl line {line_no} missing uuid")
-            u = u.strip()
+            u = normalize_uuid(rec.get("uuid"))
+            if u is None:
+                raise RuntimeError(
+                    f"assets.jsonl line {line_no} has a missing or malformed uuid: {rec.get('uuid')!r}"
+                )
             if u in seen_asset_uuids:
                 raise RuntimeError(f"Duplicate uuid in assets.jsonl: {u}")
             if (
-                rec.get("quarantined") is True
-                or rec.get("is_quarantined") is True
+                coerce_bool(rec.get("quarantined"), "quarantined", u)
+                or coerce_bool(rec.get("is_quarantined"), "is_quarantined", u)
                 or str(rec.get("status", "")).lower() == "quarantined"
                 or u in quarantined_set
             ):
@@ -378,8 +437,8 @@ def load_and_validate_bundle(
 
     txt_emb = np.load(bundle_dir / "txt_emb.f16.npy")
     img_emb = np.load(bundle_dir / "img_emb.f16.npy")
-    txt_zero = validate_vectors("txt_emb.f16.npy", txt_emb, n)
-    img_zero = validate_vectors("img_emb.f16.npy", img_emb, n)
+    validate_vectors("txt_emb.f16.npy", txt_emb, n)
+    validate_vectors("img_emb.f16.npy", img_emb, n)
 
     stats = {
         "row_count": n,
@@ -387,8 +446,6 @@ def load_and_validate_bundle(
         "img_shape": list(img_emb.shape),
         "txt_dtype": str(txt_emb.dtype),
         "img_dtype": str(img_emb.dtype),
-        "txt_zero_norm_count": txt_zero,
-        "img_zero_norm_count": img_zero,
         "quarantined_list_len": len(quarantined_set),
         "truncated_field_counts": trunc_counts,
     }
@@ -451,6 +508,222 @@ def bench_vector_col(
     }
 
 
+def reload_dataset(
+    conn: oracledb.Connection,
+    uuids: list[str],
+    asset_rows: list[tuple[Any, ...]],
+    txt_emb: np.ndarray,
+    img_emb: np.ndarray,
+    meta_items: list[tuple[str, str]],
+) -> None:
+    """Atomically replace assets, vectors, and sync metadata.
+
+    Everything from the first DELETE to the final COMMIT is one transaction, so readers keep
+    seeing the previous dataset until the new one is verified, and any failure rolls back to it.
+    Oracle DDL (including TRUNCATE) commits implicitly and must never be issued in between; the
+    foreign key and healthy indexes therefore stay in place throughout.
+    """
+    n = len(uuids)
+    with conn.cursor() as cur:
+        # An unusable index (e.g. from an interrupted build) serves no queries but can block DML.
+        for name in (TEXT_INDEX_NAME, *IVF_INDEX_NAMES.values()):
+            if index_usable(cur, name) is False:
+                drop_index(cur, name)
+
+    asset_placeholders = ", ".join(f":{i + 1}" for i in range(len(ASSET_COLS)))
+    asset_insert_sql = (
+        f"INSERT INTO PHOTO_ASSET ({', '.join(ASSET_COLS)}) VALUES ({asset_placeholders})"
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM PHOTO_VECTOR")
+            cur.execute("DELETE FROM PHOTO_ASSET")
+
+            t_asset = time.perf_counter()
+            cur.setinputsizes(
+                *(oracledb.DB_TYPE_CLOB if col in CLOB_COLS else None for col in ASSET_COLS)
+            )
+            for start in range(0, n, BATCH_SIZE):
+                cur.executemany(asset_insert_sql, asset_rows[start : start + BATCH_SIZE])
+            print(f"STAGED_PHOTO_ASSET rows={n} elapsed_s={time.perf_counter() - t_asset:.2f}")
+
+            # float16 -> float32 array.array('f')
+            t_vec = time.perf_counter()
+            cur.setinputsizes(
+                oracledb.DB_TYPE_VARCHAR,
+                oracledb.DB_TYPE_VECTOR,
+                oracledb.DB_TYPE_VECTOR,
+            )
+            for start in range(0, n, BATCH_SIZE):
+                cur.executemany(
+                    "INSERT INTO PHOTO_VECTOR (uuid, txt_emb, img_emb) VALUES (:1, :2, :3)",
+                    [
+                        (uuids[i], to_f32_array(txt_emb[i]), to_f32_array(img_emb[i]))
+                        for i in range(start, min(start + BATCH_SIZE, n))
+                    ],
+                )
+            print(f"STAGED_PHOTO_VECTOR rows={n} elapsed_s={time.perf_counter() - t_vec:.2f}")
+
+            # PHOTO_SYNC_META is a snapshot of the loaded bundle: obsolete keys must not survive.
+            cur.execute("DELETE FROM PHOTO_SYNC_META")
+            cur.setinputsizes(oracledb.DB_TYPE_VARCHAR, oracledb.DB_TYPE_CLOB)
+            cur.executemany(
+                "INSERT INTO PHOTO_SYNC_META (meta_key, meta_val, updated_at) "
+                "VALUES (:1, :2, SYSTIMESTAMP)",
+                meta_items,
+            )
+
+            cur.execute("SELECT COUNT(*) FROM PHOTO_ASSET")
+            c_asset = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM PHOTO_VECTOR")
+            c_vec = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT COUNT(*) FROM PHOTO_VECTOR v JOIN PHOTO_ASSET a ON a.uuid = v.uuid"
+            )
+            c_joined = int(cur.fetchone()[0])
+            if not (c_asset == c_vec == c_joined == n):
+                raise RuntimeError(
+                    f"Pre-commit count mismatch: expected={n} asset={c_asset} "
+                    f"vec={c_vec} joined={c_joined}"
+                )
+            print(f"COUNT_VERIFIED asset={c_asset} vector={c_vec}")
+    except BaseException:
+        try:
+            conn.rollback()
+            print("ROLLED_BACK: previous dataset kept", file=sys.stderr)
+        except oracledb.Error as exc:
+            # The session is gone; Oracle discards its uncommitted transaction.
+            print(f"ROLLBACK_CALL_FAILED: {type(exc).__name__} (nothing was committed)", file=sys.stderr)
+        raise
+
+    try:
+        conn.commit()
+    except oracledb.Error as exc:
+        raise RuntimeError(
+            "COMMIT did not confirm; the database holds either the complete previous dataset or "
+            "the complete new one (check loaded_at_utc in PHOTO_SYNC_META)"
+        ) from exc
+    print(f"COMMITTED rows={n} sync_meta_keys={len(meta_items)}")
+
+
+def ensure_constraint_and_text_index(cur: oracledb.Cursor) -> None:
+    """Repair a disabled foreign key and make sure the Oracle Text index is complete."""
+    fk_status = constraint_status(cur, FK_NAME)
+    if fk_status is None:
+        print(f"WARNING: constraint {FK_NAME} does not exist", file=sys.stderr)
+    elif fk_status != "ENABLED":
+        cur.execute(f"ALTER TABLE PHOTO_VECTOR ENABLE CONSTRAINT {FK_NAME}")
+        print(f"ENABLED_CONSTRAINT: {FK_NAME}")
+
+    t_txt = time.perf_counter()
+    usable = index_usable(cur, TEXT_INDEX_NAME)
+    if usable is False:
+        drop_index(cur, TEXT_INDEX_NAME)
+    if not usable:
+        cur.execute(
+            f"""
+            CREATE INDEX {TEXT_INDEX_NAME} ON PHOTO_ASSET(search_doc)
+            INDEXTYPE IS CTXSYS.CONTEXT
+            PARAMETERS ('LEXER {LEXER_NAME} SYNC (ON COMMIT)')
+            """
+        )
+        action = "CREATED_TEXT_INDEX"
+    else:
+        # SYNC (ON COMMIT) already ran, but it never fails the COMMIT, so finish any leftovers.
+        cur.execute(
+            "SELECT COUNT(*) FROM ctx_user_pending WHERE pnd_index_name = :i",
+            i=TEXT_INDEX_NAME,
+        )
+        if int(cur.fetchone()[0]) > 0:
+            cur.execute(f"BEGIN CTX_DDL.SYNC_INDEX('{TEXT_INDEX_NAME}'); END;")
+        # Purge the postings of the replaced rows.
+        cur.execute(f"BEGIN CTX_DDL.OPTIMIZE_INDEX('{TEXT_INDEX_NAME}', 'FULL'); END;")
+        action = "SYNCED_TEXT_INDEX"
+    print(f"{action}: {TEXT_INDEX_NAME} elapsed_s={time.perf_counter() - t_txt:.2f}")
+
+
+def gather_stats(cur: oracledb.Cursor) -> None:
+    t_stats = time.perf_counter()
+    cur.execute(
+        "BEGIN DBMS_STATS.GATHER_SCHEMA_STATS("
+        "ownname => SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')); END;"
+    )
+    print(f"GATHER_STATS_OK elapsed_s={time.perf_counter() - t_stats:.2f}")
+
+
+def tune_vector_indexes(
+    cur: oracledb.Cursor, txt_emb: np.ndarray, img_emb: np.ndarray
+) -> None:
+    """Build disk-backed IVF ONLY if Exact p50 > 450 ms (NEVER HNSW on 1 ECPU!)."""
+    # IVF centroids still describe the replaced vectors. Without the index the server uses exact
+    # search, which stays correct even if a later step here fails.
+    for name in IVF_INDEX_NAMES.values():
+        if index_usable(cur, name) is not None:
+            drop_index(cur, name)
+
+    queries = {
+        "txt_emb": build_query_vectors(txt_emb, trials=5),
+        "img_emb": build_query_vectors(img_emb, trials=5),
+    }
+    exact = {col: bench_vector_col(cur, col, q, approx=False) for col, q in queries.items()}
+    print(f"BENCH_EXACT txt={exact['txt_emb']} img={exact['img_emb']}")
+
+    built = False
+    for col, idx_name in IVF_INDEX_NAMES.items():
+        if exact[col]["p50_ms"] <= EXACT_P50_IVF_THRESHOLD_MS:
+            continue
+        t_ivf = time.perf_counter()
+        cur.execute(
+            f"""
+            CREATE VECTOR INDEX {idx_name} ON PHOTO_VECTOR({col})
+            ORGANIZATION NEIGHBOR PARTITIONS
+            DISTANCE COSINE
+            WITH TARGET ACCURACY 95
+            """
+        )
+        build_s = round(time.perf_counter() - t_ivf, 2)
+        ivf_bench = bench_vector_col(cur, col, queries[col], approx=True)
+        built = True
+        print(f"BUILT_IVF col={col} index={idx_name} build_s={build_s} bench={ivf_bench}")
+    if not built:
+        print(
+            f"IVF_SKIPPED (exact p50 <= {EXACT_P50_IVF_THRESHOLD_MS:.0f} ms for both txt_emb and img_emb)"
+        )
+
+
+def report_segments(cur: oracledb.Cursor) -> None:
+    cur.execute(
+        """
+        SELECT segment_name, segment_type,
+               ROUND(SUM(bytes) / 1024 / 1024, 2) AS mb
+          FROM user_segments
+         GROUP BY segment_name, segment_type
+         ORDER BY mb DESC
+        """
+    )
+    segs = [[r[0], r[1], float(r[2])] for r in cur.fetchall()]
+    print(f"USER_SEGMENTS_TOTAL_MB={round(sum(s[2] for s in segs), 2)}")
+    for s in segs[:20]:
+        print(f"  SEG {s[0]} ({s[1]}): {s[2]} MB")
+
+
+def post_load_maintenance(
+    conn: oracledb.Connection, txt_emb: np.ndarray, img_emb: np.ndarray
+) -> None:
+    """Index, statistics, and benchmark work that runs only after the dataset is committed."""
+    try:
+        with conn.cursor() as cur:
+            ensure_constraint_and_text_index(cur)
+            gather_stats(cur)
+            tune_vector_indexes(cur, txt_emb, img_emb)
+            report_segments(cur)
+    except Exception as exc:
+        raise RuntimeError(
+            "New dataset is committed and live, but post-load maintenance failed; "
+            f"fix the cause and rerun the load: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Load validated multimodal photo RAG bundle into Oracle ADB PHOTOS_RAG."
@@ -479,7 +752,7 @@ def main() -> None:
     uuids, asset_rows, txt_emb, img_emb, meta, val_stats = load_and_validate_bundle(
         bundle_dir
     )
-    n = len(uuids)
+    meta_items = build_meta_items(meta, len(uuids))
     print(f"VALIDATE_OK {json.dumps(val_stats, ensure_ascii=False)}")
 
     if args.dry_run:
@@ -487,17 +760,6 @@ def main() -> None:
         return
 
     env = load_env(args.env_file.expanduser() if args.env_file else None)
-
-    asset_placeholders = ", ".join(f":{i + 1}" for i in range(len(ASSET_COLS)))
-    asset_insert_sql = (
-        f"INSERT INTO PHOTO_ASSET ({', '.join(ASSET_COLS)}) VALUES ({asset_placeholders})"
-    )
-    asset_input_sizes = [
-        oracledb.DB_TYPE_CLOB if col in CLOB_COLS else None for col in ASSET_COLS
-    ]
-    vec_insert_sql = (
-        "INSERT INTO PHOTO_VECTOR (uuid, txt_emb, img_emb) VALUES (:1, :2, :3)"
-    )
 
     with oracledb.connect(
         user=env["PHOTOS_RAG_DB_USER"],
@@ -507,173 +769,9 @@ def main() -> None:
         wallet_location=env["PHOTOS_RAG_WALLET_DIR"],
         wallet_password=env["PHOTOS_RAG_WALLET_PASSWORD"],
     ) as conn:
-        with conn.cursor() as cur:
-            # Drop text/vector indexes before bulk reload for speed
-            for drop_idx in (
-                TEXT_INDEX_NAME,
-                "IDX_PHOTO_VECTOR_TXT_IVF",
-                "IDX_PHOTO_VECTOR_IMG_IVF",
-            ):
-                if index_exists(cur, drop_idx):
-                    cur.execute(f"DROP INDEX {drop_idx} FORCE" if drop_idx == TEXT_INDEX_NAME else f"DROP INDEX {drop_idx}")
-                    print(f"DROPPED_INDEX: {drop_idx}")
-
-            fk_present = constraint_exists(cur, FK_NAME)
-            if fk_present:
-                cur.execute(f"ALTER TABLE PHOTO_VECTOR DISABLE CONSTRAINT {FK_NAME}")
-
-            cur.execute("TRUNCATE TABLE PHOTO_VECTOR")
-            cur.execute("TRUNCATE TABLE PHOTO_ASSET")
-            print("TRUNCATED: PHOTO_VECTOR, PHOTO_ASSET")
-
-            # Bulk load PHOTO_ASSET
-            t_asset = time.perf_counter()
-            cur.setinputsizes(*asset_input_sizes)
-            for start in range(0, n, BATCH_SIZE):
-                batch = asset_rows[start : start + BATCH_SIZE]
-                cur.executemany(asset_insert_sql, batch)
-                conn.commit()
-            print(
-                f"LOADED_PHOTO_ASSET rows={n} elapsed_s={time.perf_counter() - t_asset:.2f}"
-            )
-
-            # Bulk load PHOTO_VECTOR (float16 -> float32 array.array('f'))
-            t_vec = time.perf_counter()
-            cur.setinputsizes(
-                oracledb.DB_TYPE_VARCHAR,
-                oracledb.DB_TYPE_VECTOR,
-                oracledb.DB_TYPE_VECTOR,
-            )
-            for start in range(0, n, BATCH_SIZE):
-                end = min(start + BATCH_SIZE, n)
-                batch_vec = [
-                    (
-                        uuids[i],
-                        to_f32_array(txt_emb[i]),
-                        to_f32_array(img_emb[i]),
-                    )
-                    for i in range(start, end)
-                ]
-                cur.executemany(vec_insert_sql, batch_vec)
-                conn.commit()
-            print(
-                f"LOADED_PHOTO_VECTOR rows={n} elapsed_s={time.perf_counter() - t_vec:.2f}"
-            )
-
-            if fk_present:
-                cur.execute(f"ALTER TABLE PHOTO_VECTOR ENABLE CONSTRAINT {FK_NAME}")
-                print(f"ENABLED_CONSTRAINT: {FK_NAME}")
-
-            # Verify exact row counts
-            cur.execute("SELECT COUNT(*) FROM PHOTO_ASSET")
-            c_asset = int(cur.fetchone()[0])
-            cur.execute("SELECT COUNT(*) FROM PHOTO_VECTOR")
-            c_vec = int(cur.fetchone()[0])
-            if c_asset != n or c_vec != n:
-                raise RuntimeError(
-                    f"Post-load count mismatch: expected={n} asset={c_asset} vec={c_vec}"
-                )
-            print(f"COUNT_VERIFIED asset={c_asset} vector={c_vec}")
-
-            # Build Oracle Text index after bulk load
-            t_txt = time.perf_counter()
-            cur.execute(
-                f"""
-                CREATE INDEX {TEXT_INDEX_NAME} ON PHOTO_ASSET(search_doc)
-                INDEXTYPE IS CTXSYS.CONTEXT
-                PARAMETERS ('LEXER {LEXER_NAME} SYNC (ON COMMIT)')
-                """
-            )
-            print(
-                f"CREATED_TEXT_INDEX: {TEXT_INDEX_NAME} elapsed_s={time.perf_counter() - t_txt:.2f}"
-            )
-
-            # Upsert meta.json into PHOTO_SYNC_META
-            meta_items: list[tuple[str, str]] = []
-            for k, v in meta.items():
-                mk = str(k)[:128]
-                mv = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-                meta_items.append((mk, mv))
-            meta_items.append(("loaded_row_count", str(n)))
-            meta_items.append(
-                ("loaded_at_utc", datetime.datetime.now(datetime.timezone.utc).isoformat())
-            )
-            cur.setinputsizes(oracledb.DB_TYPE_VARCHAR, oracledb.DB_TYPE_CLOB)
-            for mk, mv in meta_items:
-                cur.execute(
-                    """
-                    MERGE INTO PHOTO_SYNC_META t
-                    USING (SELECT :1 AS meta_key, :2 AS meta_val FROM DUAL) s
-                    ON (t.meta_key = s.meta_key)
-                    WHEN MATCHED THEN
-                        UPDATE SET t.meta_val = s.meta_val, t.updated_at = SYSTIMESTAMP
-                    WHEN NOT MATCHED THEN
-                        INSERT (meta_key, meta_val, updated_at)
-                        VALUES (s.meta_key, s.meta_val, SYSTIMESTAMP)
-                    """,
-                    [mk, mv],
-                )
-            conn.commit()
-            print(f"SYNC_META_OK keys={len(meta_items)}")
-
-            # Gather optimizer stats
-            t_stats = time.perf_counter()
-            cur.execute("BEGIN DBMS_STATS.GATHER_SCHEMA_STATS('PHOTOS_RAG'); END;")
-            print(f"GATHER_STATS_OK elapsed_s={time.perf_counter() - t_stats:.2f}")
-
-            # Benchmark Exact Cosine Search (5 trials each)
-            txt_q = build_query_vectors(txt_emb, trials=5)
-            img_q = build_query_vectors(img_emb, trials=5)
-            exact_txt = bench_vector_col(cur, "txt_emb", txt_q, approx=False)
-            exact_img = bench_vector_col(cur, "img_emb", img_q, approx=False)
-            print(f"BENCH_EXACT txt={exact_txt} img={exact_img}")
-
-            # Build disk-backed IVF ONLY if Exact p50 > 450 ms (NEVER HNSW on 1 ECPU!)
-            ivf_results: dict[str, Any] = {}
-            for col, exact_res, idx_name, queries in [
-                ("txt_emb", exact_txt, "IDX_PHOTO_VECTOR_TXT_IVF", txt_q),
-                ("img_emb", exact_img, "IDX_PHOTO_VECTOR_IMG_IVF", img_q),
-            ]:
-                if exact_res["p50_ms"] > EXACT_P50_IVF_THRESHOLD_MS:
-                    t_ivf = time.perf_counter()
-                    cur.execute(
-                        f"""
-                        CREATE VECTOR INDEX {idx_name} ON PHOTO_VECTOR({col})
-                        ORGANIZATION NEIGHBOR PARTITIONS
-                        DISTANCE COSINE
-                        WITH TARGET ACCURACY 95
-                        """
-                    )
-                    build_s = round(time.perf_counter() - t_ivf, 2)
-                    ivf_bench = bench_vector_col(cur, col, queries, approx=True)
-                    ivf_results[col] = {
-                        "index": idx_name,
-                        "build_s": build_s,
-                        "approx_bench": ivf_bench,
-                    }
-                    print(f"BUILT_IVF col={col} index={idx_name} build_s={build_s} bench={ivf_bench}")
-            if not ivf_results:
-                print(
-                    f"IVF_SKIPPED (exact p50 <= {EXACT_P50_IVF_THRESHOLD_MS:.0f} ms for both txt_emb and img_emb)"
-                )
-
-            # Check tablespace MB used via user_segments
-            cur.execute(
-                """
-                SELECT segment_name, segment_type,
-                       ROUND(SUM(bytes) / 1024 / 1024, 2) AS mb
-                  FROM user_segments
-                 GROUP BY segment_name, segment_type
-                 ORDER BY mb DESC
-                """
-            )
-            segs = [[r[0], r[1], float(r[2])] for r in cur.fetchall()]
-            total_mb = round(sum(s[2] for s in segs), 2)
-            print(f"USER_SEGMENTS_TOTAL_MB={total_mb}")
-            for s in segs[:20]:
-                print(f"  SEG {s[0]} ({s[1]}): {s[2]} MB")
-
-            print(f"LOAD_COMPLETE total_elapsed_s={time.perf_counter() - t_start:.2f}")
+        reload_dataset(conn, uuids, asset_rows, txt_emb, img_emb, meta_items)
+        post_load_maintenance(conn, txt_emb, img_emb)
+    print(f"LOAD_COMPLETE total_elapsed_s={time.perf_counter() - t_start:.2f}")
 
 
 if __name__ == "__main__":
